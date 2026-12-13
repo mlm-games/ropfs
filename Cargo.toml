@@ -1,6 +1,6 @@
 [package]
 name = "ropfs"
-version = "0.4.0"
+version = "0.4.1"
 edition = "2024"
 rust-version = "1.85"
 repository = "https://github.com/mlm-games/ropfs"
@@ -28,6 +28,7 @@ web-sys = { version = "0.3", features = [
     "Blob",
     "Navigator",
     "Storage",
+    "StorageEvent",
     "StorageEstimate",
     "StorageManager",
     "Window",

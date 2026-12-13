@@ -45,12 +45,63 @@ impl Fs {
     pub fn new() -> Self {
         let fs = Self::default();
         #[cfg(target_arch = "wasm32")]
-        fs.hydrate_from_local_storage();
+        {
+            fs.hydrate_from_local_storage();
+            Self::install_storage_listener(fs.inner.clone());
+        }
         fs
     }
 
     fn normalize(p: &Path) -> PathBuf {
-        p.to_path_buf()
+        let mut out = PathBuf::new();
+        for comp in p.components() {
+            match comp {
+                std::path::Component::RootDir
+                | std::path::Component::CurDir
+                | std::path::Component::Prefix(_) => {}
+                std::path::Component::ParentDir => out.push(".."),
+                std::path::Component::Normal(s) => out.push(s),
+            }
+        }
+        out
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn install_storage_listener(inner: Arc<RwLock<MemoryInner>>) {
+        use std::sync::Once;
+        static ONCE: Once = Once::new();
+        ONCE.call_once(|| {
+            let Some(window) = web_sys::window() else {
+                return;
+            };
+            let closure = wasm_bindgen::closure::Closure::wrap(Box::new(
+                move |event: web_sys::StorageEvent| {
+                    let mut g = inner.write().unwrap();
+                    let Some(key) = event.key() else {
+                        g.files.clear();
+                        g.mtimes.clear();
+                        g.dirs.clear();
+                        return;
+                    };
+                    let Some(rest) = key.strip_prefix(Self::ls_prefix()) else {
+                        return;
+                    };
+                    if let Some(dir) = rest.strip_suffix("/__dir__") {
+                        g.dirs.remove(&Self::normalize(Path::new(dir)));
+                        return;
+                    }
+                    let p = Self::normalize(Path::new(rest));
+                    g.files.remove(&p);
+                    g.mtimes.remove(&p);
+                },
+            ) as Box<dyn FnMut(web_sys::StorageEvent)>);
+            use wasm_bindgen::JsCast as _;
+            let _ = window.add_event_listener_with_callback(
+                "storage",
+                closure.as_ref().unchecked_ref(),
+            );
+            closure.forget();
+        });
     }
 
     #[cfg(target_arch = "wasm32")]
@@ -60,11 +111,7 @@ impl Fs {
 
     #[cfg(target_arch = "wasm32")]
     fn to_ls_key(path: &Path) -> String {
-        let s = path.to_string_lossy().replace('\\', "/");
-        let s = s
-            .trim_start_matches("./")
-            .trim_start_matches('/')
-            .to_string();
+        let s = Self::normalize(path).to_string_lossy().replace('\\', "/");
         format!("{}{}", Self::ls_prefix(), s)
     }
 
@@ -79,10 +126,13 @@ impl Fs {
             return;
         };
         let len = ls.length().ok().unwrap_or(0);
+        let mut keys = Vec::new();
         for i in 0..len {
-            let Ok(Some(key)) = ls.key(i) else {
-                continue;
-            };
+            if let Ok(Some(key)) = ls.key(i) {
+                keys.push(key);
+            }
+        }
+        for key in keys {
             if !key.starts_with(Self::ls_prefix()) {
                 continue;
             }
@@ -110,24 +160,28 @@ impl Fs {
     }
 
     #[cfg(target_arch = "wasm32")]
-    fn ls_set(path: &Path, data: &[u8]) {
-        if let Some(ls) = Self::local_storage() {
-            let key = Self::to_ls_key(path);
-            let s = base64::engine::general_purpose::STANDARD.encode(data);
-            let _ = ls.set_item(&key, &s);
-        }
+    fn ls_set(path: &Path, data: &[u8]) -> io::Result<()> {
+        let Some(ls) = Self::local_storage() else {
+            return Ok(());
+        };
+        let key = Self::to_ls_key(path);
+        let s = base64::engine::general_purpose::STANDARD.encode(data);
+        ls.set_item(&key, &s)
+            .map_err(|_| io::Error::new(io::ErrorKind::StorageFull, "localStorage set_item failed"))
     }
 
     #[cfg(target_arch = "wasm32")]
-    fn ls_remove(path: &Path) {
-        if let Some(ls) = Self::local_storage() {
-            let key = Self::to_ls_key(path);
-            let _ = ls.remove_item(&key);
-        }
+    fn ls_remove(path: &Path) -> io::Result<()> {
+        let Some(ls) = Self::local_storage() else {
+            return Ok(());
+        };
+        let key = Self::to_ls_key(path);
+        ls.remove_item(&key)
+            .map_err(|_| io::Error::new(io::ErrorKind::StorageFull, "localStorage remove_item failed"))
     }
 
     #[cfg(target_arch = "wasm32")]
-    fn ls_remove_prefix(prefix: &Path) {
+    fn ls_remove_prefix(prefix: &Path) -> io::Result<()> {
         if let Some(ls) = Self::local_storage() {
             let prefix_key = Self::to_ls_key(prefix);
             let dir_prefix = format!("{}/__dir__", prefix_key);
@@ -146,9 +200,12 @@ impl Fs {
                 }
             }
             for k in to_remove {
-                let _ = ls.remove_item(&k);
+                ls.remove_item(&k).map_err(|_| {
+                    io::Error::new(io::ErrorKind::StorageFull, "localStorage remove_item failed")
+                })?;
             }
         }
+        Ok(())
     }
 
     #[cfg(target_arch = "wasm32")]
@@ -208,9 +265,9 @@ impl Fs {
             let mut cur = PathBuf::new();
             for comp in path.components() {
                 cur.push(comp);
-                g.dirs.insert(cur.clone());
+                g.dirs.insert(Self::normalize(&cur));
             }
-            g.dirs.insert(path.to_path_buf());
+            g.dirs.insert(Self::normalize(path));
         }
         std::fs::create_dir_all(path)
     }
@@ -325,13 +382,15 @@ impl Fs {
             let mut cur = PathBuf::new();
             for comp in path.components() {
                 cur.push(comp);
-                g.dirs.insert(cur.clone());
+                g.dirs.insert(Self::normalize(&cur));
             }
-            g.dirs.insert(path.to_path_buf());
+            g.dirs.insert(Self::normalize(path));
         }
         if let Some(ls) = Self::local_storage() {
             let key = format!("{}/__dir__", Self::to_ls_key(path));
-            let _ = ls.set_item(&key, "1");
+            ls.set_item(&key, "1").map_err(|_| {
+                io::Error::new(io::ErrorKind::StorageFull, "localStorage set_item failed")
+            })?;
         }
         Ok(())
     }
@@ -355,23 +414,22 @@ impl Fs {
         Ok(None)
     }
     pub fn write(&self, path: &Path, data: &[u8]) -> io::Result<()> {
-        {
-            let mut g = self.inner.write().unwrap();
-            if let Some(parent) = path.parent() {
-                drop(g);
-                self.create_dir_all(parent)?;
-                g = self.inner.write().unwrap();
-            }
-            g.files.insert(Self::normalize(path), data.to_vec());
-            g.mtimes.insert(Self::normalize(path), now_secs());
-            if let Some(parent) = path.parent() {
-                g.dirs.insert(parent.to_path_buf());
-            }
+        if let Some(parent) = path.parent() {
+            self.create_dir_all(parent)?;
         }
-        Self::ls_set(path, data);
+        Self::ls_set(path, data)?;
+        let mut g = self.inner.write().unwrap();
+        g.files.insert(Self::normalize(path), data.to_vec());
+        g.mtimes.insert(Self::normalize(path), now_secs());
+        if let Some(parent) = path.parent() {
+            g.dirs.insert(Self::normalize(parent));
+        }
         Ok(())
     }
     pub fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+        if Self::normalize(from) == Self::normalize(to) {
+            return Ok(());
+        }
         {
             let mut g = self.inner.write().unwrap();
             let from_n = Self::normalize(from);
@@ -390,7 +448,7 @@ impl Fs {
                     if let Some(ls) = Self::local_storage() {
                         let key = Self::to_ls_key(from);
                         if let Ok(Some(s)) = ls.get_item(&key) {
-                            g.files.insert(to_n.clone(), s.into_bytes());
+                            g.files.insert(to_n.clone(), Self::ls_decode(&s));
                             g.mtimes.insert(to_n.clone(), now_secs());
                         }
                     }
@@ -448,34 +506,44 @@ impl Fs {
         if let Some(ls) = Self::local_storage() {
             let from_key = Self::to_ls_key(from);
             let to_key = Self::to_ls_key(to);
+            let mut pairs: Vec<(String, String)> = Vec::new();
             if let Ok(Some(v)) = ls.get_item(&from_key) {
-                let _ = ls.set_item(&to_key, &v);
-                let _ = ls.remove_item(&from_key);
+                pairs.push((from_key.clone(), to_key.clone()));
+                let _ = v;
             }
             let from_dir = format!("{}/__dir__", from_key);
             let to_dir = format!("{}/__dir__", to_key);
-            if let Ok(Some(v)) = ls.get_item(&from_dir) {
-                let _ = ls.set_item(&to_dir, &v);
-                let _ = ls.remove_item(&from_dir);
+            if ls.get_item(&from_dir).ok().flatten().is_some() {
+                pairs.push((from_dir, to_dir));
             }
             let prefix_from = format!("{}/", from_key);
             let prefix_to = format!("{}/", to_key);
-            let mut moves = Vec::new();
             let len = ls.length().ok().unwrap_or(0);
             for i in 0..len {
                 if let Ok(Some(k)) = ls.key(i) {
                     if k.starts_with(&prefix_from) {
-                        moves.push(k);
+                        let new_k = format!("{}{}", prefix_to, &k[prefix_from.len()..]);
+                        pairs.push((k, new_k));
                     }
                 }
             }
-            for k in moves {
-                if let Ok(Some(v)) = ls.get_item(&k) {
-                    let rest = &k[prefix_from.len()..];
-                    let new_k = format!("{}{}", prefix_to, rest);
-                    let _ = ls.set_item(&new_k, &v);
-                    let _ = ls.remove_item(&k);
-                }
+            let mut values = Vec::new();
+            for (from_k, to_k) in &pairs {
+                let v = ls
+                    .get_item(from_k)
+                    .map_err(|_| io::Error::new(io::ErrorKind::Other, "localStorage get_item failed"))?
+                    .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "rename source vanished"))?;
+                values.push((from_k.clone(), to_k.clone(), v));
+            }
+            for (_, to_k, v) in &values {
+                ls.set_item(to_k, v).map_err(|_| {
+                    io::Error::new(io::ErrorKind::StorageFull, "localStorage set_item failed")
+                })?;
+            }
+            for (from_k, _, _) in &values {
+                ls.remove_item(from_k).map_err(|_| {
+                    io::Error::new(io::ErrorKind::StorageFull, "localStorage remove_item failed")
+                })?;
             }
         }
         Ok(())
@@ -489,21 +557,19 @@ impl Fs {
         Ok(len)
     }
     pub fn remove_file(&self, path: &Path) -> io::Result<()> {
+        Self::ls_remove(path)?;
         let mut g = self.inner.write().unwrap();
         g.files.remove(&Self::normalize(path));
         g.mtimes.remove(&Self::normalize(path));
-        Self::ls_remove(path);
         Ok(())
     }
     pub fn remove_dir_all(&self, path: &Path) -> io::Result<()> {
-        {
-            let mut g = self.inner.write().unwrap();
-            let p = Self::normalize(path);
-            g.files.retain(|k, _| !k.starts_with(&p));
-            g.mtimes.retain(|k, _| !k.starts_with(&p));
-            g.dirs.retain(|d| !d.starts_with(&p) && d != &p);
-        }
-        Self::ls_remove_prefix(path);
+        Self::ls_remove_prefix(path)?;
+        let mut g = self.inner.write().unwrap();
+        let p = Self::normalize(path);
+        g.files.retain(|k, _| !k.starts_with(&p));
+        g.mtimes.retain(|k, _| !k.starts_with(&p));
+        g.dirs.retain(|d| !d.starts_with(&p) && d != &p);
         Ok(())
     }
     pub fn exists(&self, path: &Path) -> bool {
